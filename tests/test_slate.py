@@ -177,16 +177,15 @@ def test_rank_contracts_picks_better_side():
     assert len(top) == 1 and top.iloc[0]["ev_c"] == rows["ev_c"].max()
 
 
-def test_bias_for_is_position_scoped():
-    assert S.bias_for(S.BIAS_V32, "rush_yds", "RB") == 0.045
-    assert S.bias_for(S.BIAS_V32, "rush_yds", "QB") == 0.0      # QB scrambles are not corrected
-    assert S.bias_for(S.BIAS_V32, "pass_yds", "QB") == -0.046
-    assert S.bias_for(S.BIAS_V32, "receptions", "QB") == 0.0
-    assert S.bias_for({"rush_yds": 0.02}, "rush_yds", "QB") == 0.02   # flat form still accepted
+def test_bias_for_forms():
+    b = {"rush_yds": {"RB": 0.045}, "pass_yds": -0.02}
+    assert S.bias_for(b, "rush_yds", "RB") == 0.045
+    assert S.bias_for(b, "rush_yds", "QB") == 0.0
+    assert S.bias_for(b, "pass_yds", "QB") == -0.02          # flat form applies to every group
     assert S.bias_for(None, "rush_yds", "RB") == 0.0
 
 
-def test_qb_rushing_line_not_bias_corrected():
+def test_position_scoped_bias_leaves_qb_rushing_alone():
     st, slate = _FakeState(), _fake_slate()
     rng = np.random.default_rng(3)
     slate[0].sims["LA"]["q"]["rush_yds"] = rng.normal(8, 6, 4000).round()
@@ -194,7 +193,7 @@ def test_qb_rushing_line_not_bias_corrected():
         {"name": "Over", "description": "Matthew Stafford", "price": -110, "point": 6.5},
         {"name": "Under", "description": "Matthew Stafford", "price": -110, "point": 6.5}]}]}]}
     lines = {("DAL", "LA"): S.consensus_props(S.parse_props(ev))}
-    rows, _ = S.score_lines(st, slate, lines, cal={}, use_cal=False, bias=S.BIAS_V32)
+    rows, _ = S.score_lines(st, slate, lines, cal={}, use_cal=False, bias={"rush_yds": {"RB": 0.045}})
     o = rows[rows.side == "Over"].iloc[0]
     assert o["edge"] == pytest.approx(o["edge_raw"])
 
@@ -215,3 +214,42 @@ def test_books_any_counts_books_at_any_line():
             {"name": "Under", "description": "X Y", "price": -110, "point": 49.5}]}]}]}
     c = S.consensus_props(S.parse_props(ev)).iloc[0]
     assert c["n_books"] == 1 and c["books_any"] == 2
+
+
+def test_redact_and_key_format():
+    url = "https://api.the-odds-api.com/v4/sports/x/events?apiKey=abc123&regions=us"
+    assert "abc123" not in S.redact(url, "abc123")
+    assert S.redact("bad key abc123 here", "abc123") == "bad key *** here"
+    assert S.looks_like_odds_key("0123456789abcdef0123456789abcdef")
+    assert not S.looks_like_odds_key('pkill -f "streamlit run"; sleep 1')
+
+
+def test_odds_client_error_hides_key(monkeypatch):
+    class R:
+        status_code, reason, headers = 401, "Unauthorized", {}
+        url = "https://api.the-odds-api.com/v4/sports/americanfootball_nfl/events?apiKey=FAKEKEY123"
+    monkeypatch.setattr(S.requests, "get", lambda *a, **k: R())
+    with pytest.raises(S.requests.HTTPError) as e:
+        S.OddsClient("FAKEKEY123").events()
+    assert "FAKEKEY123" not in str(e.value) and "401" in str(e.value)
+
+
+def test_recent_volume_and_role_check():
+    stats = pd.DataFrame(dict(player_id=["c"] * 6, season=[2026] * 6, week=[9, 10, 11, 12, 13, 15],
+                              carries=[5, 20, 20, 20, 20, 99], targets=[1] * 6, attempts=[0] * 6))
+    rv = S.recent_volume(stats, 2026, 15)            # week 15 excluded; last 4 = weeks 10-13
+    assert rv.loc["c", "carries"] == 20
+    sp = dict(rush_att=np.full(1000, 10.0), played=np.ones(1000, bool))
+    mv, r, flag = S.role_check(sp, "rush_yds", "c", rv)
+    assert mv == 10 and r == 20 and flag and "carries" in flag
+    sp["rush_att"] = np.full(1000, 19.0)
+    assert S.role_check(sp, "rush_yds", "c", rv)[2] is None
+    assert S.role_check(sp, "rush_yds", "nobody", rv)[2] is None
+
+
+def test_triage_role_flag_goes_to_review():
+    df = pd.DataFrame(dict(edge=[0.03, 0.03], p_plays=[1.0, 1.0], qb_flag=[None, None],
+                           role_flag=["role: model 10.0 carries vs 20.0 last 4", None]))
+    t = S.triage(df, review_edge=0.08)
+    assert t["tag"].tolist() == ["Review", "Play"]
+    assert t["why"].iloc[0].startswith("role:")

@@ -54,6 +54,21 @@ class Params:
     league_recency: bool = True
     max_role_rank: int = 4       # role priors for ranks 1..max_role_rank; deeper players share the last
     eff_clip: float = 10.0       # cap on |implied - team norm| in points
+    # Within-group split (v3.3). "legacy": each player's share of team volume in the games HE
+    # played, from any team, then renormalized across the roster. A backup's share then includes
+    # the games the starter missed, and a new arrival brings his old team's share, so the
+    # roster's shares sum past the group total and renormalizing takes volume from the starter
+    # (Week 15 2026: Gibbs 0.51 of DET RB carries modeled vs 0.61 over the last 4 games;
+    # Corum 0.56 vs 0.74). "choice_set": one strength per current-roster player, fit on the
+    # current team's games only, with a player's share in a game = strength / sum over the
+    # roster players present (conditional logit, MM updates), shrunk toward the role prior.
+    share_model: str = "choice_set"
+    share_decay: float | None = None   # per-week decay for the split; None = `decay`
+    share_groups: tuple = ("RB", "WR", "TE")
+    # Which volumes use the choice-set split. Walk-forward 2025 (wks 2-18): carries improved
+    # (rushing Brier -0.0011 contested), targets got worse (receptions +0.0011, receiving yds
+    # +0.0007), so targets keep the legacy split.
+    share_kinds: tuple = ("car",)
 
 
 # ---------------------------------------------------------------------------
@@ -476,7 +491,114 @@ def fit_state(pbp: pd.DataFrame, positions: pd.DataFrame, cutoff: tuple[int, int
     for (pid, pool), d in yo.groupby(["player_id", "pool"]):
         st.pools[(pid, pool)] = (d["yards"].to_numpy(float), d["w"].to_numpy(float))
 
+    if params.share_model == "choice_set":
+        _choice_set_shares(st, pg, t_cut, cutoff[0], params)
     return st
+
+
+def _choice_set_split(present: np.ndarray, counts: np.ndarray, w: np.ndarray, prior: np.ndarray,
+                      prior_n: float, iters: int = 500, tol: float = 1e-9) -> np.ndarray:
+    """Strengths s (sum 1) maximizing the weighted conditional-logit likelihood
+    P(touch goes to i | game g) = s_i / sum_{j present in g} s_j, plus one pseudo-game with every
+    player present and prior_n touches split by `prior` (the shrinkage).
+
+    present, counts: games x players (bool, touches); w: game weights. MM update (Hunter 2004):
+    s_i <- C_i / sum_g w_g N_g [i present in g] / S_g.
+    """
+    G, J = present.shape
+    pres = np.vstack([present, np.ones((1, J), bool)])
+    cnt = np.vstack([counts, prior_n * prior / max(prior.sum(), 1e-12)])
+    ww = np.append(w, 1.0)
+    N = (cnt * pres).sum(axis=1)
+    keep = N > 0
+    pres, cnt, ww, N = pres[keep], cnt[keep], ww[keep], N[keep]
+    C = (ww[:, None] * cnt).sum(axis=0)
+    s = prior / max(prior.sum(), 1e-12)
+    for _ in range(iters):
+        S = (pres * s).sum(axis=1)
+        E = ((ww * N / np.maximum(S, 1e-12))[:, None] * pres).sum(axis=0)
+        new = np.where(E > 0, C / np.maximum(E, 1e-12), s)
+        new = np.maximum(new, 1e-6)
+        new /= new.sum()
+        if np.max(np.abs(new - s)) < tol:
+            s = new
+            break
+        s = new
+    return s
+
+
+def _choice_set_shares(st: State, pg: pd.DataFrame, t_cut: int, season: int, params: Params) -> None:
+    """Replace each current-roster player's share posterior MEAN with his choice-set split times
+    the team's group share (same scale as legacy shares: fraction of team volume), keeping the
+    posterior concentration (a + b), i.e. the legacy uncertainty. Only ratios within a group
+    matter in simulation. Players back on the team but not on the recent-games roster get
+    choice-set shares on the same scale, so adding them in the app does not import a share
+    inflated by games the starter missed."""
+    P = st.players
+    dec = params.share_decay if params.share_decay is not None else params.decay
+    d = pg.copy()
+    d["ws"] = dec ** (t_cut - d["t"]) * params.season_decay ** (season - d["t"] // 20)
+    st.diagnostics["share_split"] = {}
+    for team, roster in st.roster.items():
+        dt = d[d["posteam"] == team]
+        for share, col in [("car", "carries"), ("tgt", "targets")]:
+            if share not in params.share_kinds:
+                continue
+            g_share = st.team_group_share.get((team, share), {})
+            for grp in params.share_groups:
+                ids = [p for p in roster if P.loc[p, "group"] == grp]
+                returning = P.index[(P["team"] == team) & (P["group"] == grp) & ~P.index.isin(roster)
+                                    & (P["last_t"] >= (season - 1) * 20)].tolist()
+                if len(ids) < 2 or g_share.get(grp, 0) <= 0:
+                    continue
+                s = _fit_split(dt, ids, col, P, share)
+                mus = dict(zip(ids, np.clip(s * g_share[grp], 1e-4, 0.95)))
+                if returning:
+                    # Players back on the team but absent from its recent games (the app can add
+                    # them): fit with the roster in the same choice sets, then placed on the
+                    # roster's scale through the roster players common to both fits. The roster's
+                    # own values come from the roster-only fit above (walk-forward 2025: adding
+                    # returning players to the roster fit cost rushing Brier, 0.22864 -> 0.22937).
+                    # prior for a returning player: the deepest role on this roster, not the
+                    # position-group mean (which sits at RB2 level and handed a back with no recent
+                    # games a near-starter split)
+                    deep = float(P.loc[ids, f"m_{share}"].min())
+                    s2 = _fit_split(dt, ids + returning, col, P, share, {p: deep for p in returning})
+                    scale = s.sum() / max(s2[: len(ids)].sum(), 1e-12)
+                    for p, x in zip(returning, s2[len(ids):] * scale):
+                        mus[p] = float(np.clip(x * g_share[grp], 1e-4, 0.95))
+                for p, mu in mus.items():
+                    conc = float(P.loc[p, f"a_{share}"] + P.loc[p, f"b_{share}"])
+                    P.loc[p, f"a_{share}"] = mu * conc
+                    P.loc[p, f"b_{share}"] = (1 - mu) * conc
+                st.diagnostics["share_split"][f"{team}_{share}_{grp}"] = {
+                    P.loc[p, "name"]: round(float(x), 3) for p, x in zip(ids, s)}
+
+
+def _fit_split(dt: pd.DataFrame, ids: list, col: str, P: pd.DataFrame, share: str,
+               prior_override: dict | None = None) -> np.ndarray:
+    """Choice-set strengths for players `ids` from team-game rows `dt` (current team only)."""
+    dg = dt[dt["player_id"].isin(ids)]
+    games = dg["game_id"].unique()
+    present = np.zeros((len(games), len(ids)), bool)
+    counts = np.zeros((len(games), len(ids)))
+    w = np.zeros(len(games))
+    if len(games):
+        gi = {g: i for i, g in enumerate(games)}
+        ji = {p: j for j, p in enumerate(ids)}
+        r = dg["game_id"].map(gi).to_numpy()
+        c = dg["player_id"].map(ji).to_numpy()
+        present[r, c] = True
+        np.add.at(counts, (r, c), dg[col].to_numpy(float))
+        w[r] = dg["ws"].to_numpy(float)
+    prior = P.loc[ids, f"m_{share}"].astype(float)
+    if prior_override:
+        prior = prior.copy()
+        for p, v in prior_override.items():
+            prior[p] = v
+    prior = prior.fillna(prior.min() if prior.notna().any() else 0.05).to_numpy(float)
+    k = float(np.nanmax(P.loc[ids, f"k_{share}"].to_numpy(float)))
+    return _choice_set_split(present, counts, w, prior, k)
 
 
 # ---------------------------------------------------------------------------

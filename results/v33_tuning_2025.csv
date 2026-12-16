@@ -1,0 +1,11 @@
+model,market,n,brier_raw
+v3.2,anytime_td,4035,0.15869
+v3.2,pass_yds,1714,0.2206
+v3.2,rec_yds,3262,0.22953
+v3.2,receptions,5241,0.22369
+v3.2,rush_yds,1732,0.22989
+v3.3,anytime_td,4035,0.15886
+v3.3,pass_yds,1714,0.22033
+v3.3,rec_yds,3262,0.22988
+v3.3,receptions,5241,0.22382
+v3.3,rush_yds,1732,0.22864

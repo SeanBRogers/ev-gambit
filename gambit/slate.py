@@ -55,19 +55,10 @@ MARKET_LABEL = {"rush_yds": "Rushing yards", "receptions": "Receptions", "rec_yd
                 "pass_yds": "Passing yards", "anytime_td": "Anytime TD"}
 LABEL_MARKET = {v.lower(): k for k, v in MARKET_LABEL.items()} | {k: k for k in MARKET_LABEL}
 
-# Mean (model P - outcome) on contested lines, 2026 holdout weeks 1-6, v3.2 with live information
-# (README, "Known limits"). Negative = the model's Over probability runs low. Subtracting it from
-# P(over) removes the average lean; the estimates come from six weeks, so treat them as rough.
-# market -> {position group: bias}. The rushing lean comes from a sitting player's volume going to
-# his modeled teammates, which over-feeds RBs; nothing like it applies to QB scrambles or WR
-# end-arounds, so rushing is corrected for RBs only. Passing yards applies to the QB.
-BIAS_V32 = {
-    "receptions": {"WR": -0.034, "TE": -0.034, "RB": -0.034},
-    "rec_yds": {"WR": -0.029, "TE": -0.029, "RB": -0.029},
-    "rush_yds": {"RB": 0.045},
-    "pass_yds": {"QB": -0.046},
-    "anytime_td": {"WR": 0.003, "TE": 0.003, "RB": 0.003},
-}
+# Optional per-market lean to subtract from P(over), as {market: float} or
+# {market: {group: float}}. The scanner no longer ships a fixed table: the v3.2 holdout leans
+# were measured on the old share model, and the Top 20 tab now uses a calibration fit on
+# contested rows (calibration_contested.json) instead.
 
 # Default books for the sportsbook board (The Odds API keys; Caesars is williamhill_us).
 # Up to 10 bookmakers cost the same as one region per market.
@@ -114,6 +105,17 @@ def norm_name(name: str) -> str:
     return " ".join(s.split())
 
 
+def redact(text: str, key: str | None) -> str:
+    """Hide an API key in a URL or message."""
+    text = re.sub(r"(apiKey=)[^&\s]+", r"\1***", str(text))
+    return text.replace(key, "***") if key else text
+
+
+def looks_like_odds_key(key: str) -> bool:
+    """The Odds API keys are 32 hex characters."""
+    return bool(re.fullmatch(r"[0-9a-fA-F]{32}", key.strip()))
+
+
 def american_profit(odds: float) -> float:
     """Profit per $1 staked at American odds."""
     return odds / 100.0 if odds > 0 else 100.0 / -odds
@@ -154,7 +156,7 @@ def game_wind(g: pd.Series, home_stadium: dict, weather_fn=None) -> tuple[float,
 def default_inputs(stv: M.State, g: pd.Series, spread_line: float, total_line: float, wind: float,
                    reasons: dict, inj_week: pd.DataFrame, snaps: pd.DataFrame,
                    av_model: A.Availability | None, season: int, week: int,
-                   active: set | None = None) -> tuple[dict, dict]:
+                   active: set | None = None, recently_out: set | None = None) -> tuple[dict, dict]:
     """team -> GameInputs with the Slate tab's defaults (spread_line: + = home favored), plus
     team -> notes.
 
@@ -162,8 +164,11 @@ def default_inputs(stv: M.State, g: pd.Series, spread_line: float, total_line: f
     not in the team's recent games but not ruled out (e.g. back from IR) is added here, and plays
     with his estimated probability, which is low for a player who missed the last game. A
     returning QB with more weighted dropbacks than the default starter is not guessed at: the
-    team is flagged qb_uncertain and its rows go to Wait. Only players on the team's active
-    roster this week (`active`: set of (team, player_id) with status ACT) count as returning.
+    team is flagged qb_uncertain and its rows go to Wait. A player counts as returning only if
+    he is on the team's active roster this week (`active`: (team, player_id) with status ACT)
+    AND was inactive or on a reserve list in at least one of the previous three weeks
+    (`recently_out`). Active-all-along players absent from offensive snaps (special-teams-only
+    backs, for one) are not added.
     """
     P = stv.players
     out, notes = {}, {}
@@ -172,7 +177,8 @@ def default_inputs(stv: M.State, g: pd.Series, spread_line: float, total_line: f
         returning = P[(P["team"] == team) & P["group"].isin(["QB", "RB", "WR", "TE"])
                       & ~P.index.isin(roster) & (P["last_t"] >= (season - 1) * 20)
                       & ~P.index.isin(list(reasons))]
-        returning = returning[[(team, p) in (active or set()) for p in returning.index]]
+        returning = returning[[(team, p) in (active or set()) and (team, p) in (recently_out or set())
+                               for p in returning.index]]
         adds = [p for p in returning.index if P.loc[p, "group"] != "QB"]
         ret_qbs = [p for p in returning.index if P.loc[p, "group"] == "QB"]
         outs = [p for p in roster if p in reasons]
@@ -222,6 +228,8 @@ def simulate_slate(stv: M.State, games: pd.DataFrame, inj: pd.DataFrame, rstat: 
     inj_week = inj[inj["week"] == week]
     rw = rstat[(rstat["week"] == week) & (rstat["status"] == "ACT")]
     active = set(zip(rw["team"], rw["gsis_id"]))
+    prev = rstat[(rstat["week"] >= week - 3) & (rstat["week"] < week) & (rstat["status"] != "ACT")]
+    recently_out = set(zip(prev["team"], prev["gsis_id"]))
     home_stadium = home_stadium or {}
     out = []
     rows = list(games.iterrows())
@@ -241,7 +249,7 @@ def simulate_slate(stv: M.State, games: pd.DataFrame, inj: pd.DataFrame, rstat: 
             continue
         wind, wnote = winds[i]
         gis, notes = default_inputs(stv, g, float(spread), float(total), wind, reasons, inj_week, snaps,
-                                    av_model, season, week, active)
+                                    av_model, season, week, active, recently_out)
         seed = int(week) * 1000 + i * 10
         sims = {t: M.simulate_team(stv, gi, n=n, seed=seed + j) for j, (t, gi) in enumerate(gis.items())}
         out.append(GameSim(key, label, float(spread), float(total), src, wind, wnote, sims, notes))
@@ -276,6 +284,49 @@ def games_table(slate: list[GameSim]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+ROLE_STAT = {   # market -> (model sample keys summed, box-score columns summed)
+    "rush_yds": (("rush_att",), ("carries",)),
+    "receptions": (("targets",), ("targets",)),
+    "rec_yds": (("targets",), ("targets",)),
+    "pass_yds": (("pass_att",), ("attempts",)),
+    "anytime_td": (("rush_att", "targets"), ("carries", "targets")),
+}
+
+
+def recent_volume(stats: pd.DataFrame, season: int, week: int, last_n: int = 4) -> pd.DataFrame:
+    """Per player: mean carries / targets / attempts over his last `last_n` games played
+    before (season, week)."""
+    s = stats.copy()
+    t = s["season"] * 20 + s["week"]
+    s = s[t < season * 20 + week].assign(_t=t)
+    cols = ["carries", "targets", "attempts"]
+    for c in cols:
+        s[c] = pd.to_numeric(s.get(c), errors="coerce").fillna(0)
+    s = s.sort_values("_t").groupby("player_id").tail(last_n)
+    return s.groupby("player_id")[cols].mean()
+
+
+def role_check(sp: dict, market: str, pid: str, recent: pd.DataFrame | None,
+               low: float = 0.75, high: float = 1.33, min_recent: float = 3.0) -> tuple:
+    """(model volume, recent volume, flag text or None). Flags a line whose simulated volume
+    is far from what the player has actually been getting: the share model lags role changes."""
+    if recent is None or pid not in recent.index:
+        return np.nan, np.nan, None
+    mk, rk = ROLE_STAT[market]
+    vals = [M.own_samples(sp, k) for k in mk]
+    if any(v is None for v in vals):
+        return np.nan, np.nan, None
+    mv = float(sum(v.mean() for v in vals))
+    rv = float(sum(recent.loc[pid, c] for c in rk))
+    if rv < min_recent:
+        return mv, rv, None
+    ratio = mv / rv
+    label = {"rush_yds": "carries", "pass_yds": "attempts", "anytime_td": "touches"}.get(market, "targets")
+    if ratio < low or ratio > high:
+        return mv, rv, f"role: model {mv:.1f} {label} vs {rv:.1f} last 4"
+    return mv, rv, None
+
+
 def model_prob(sims_player: dict, market: str, line: float, cal: dict | None, use_cal: bool) -> float | None:
     """P(stat >= line) from the sims in which the player plays (props void when he sits)."""
     x = M.own_samples(sims_player, SIM_KEY[market])
@@ -305,6 +356,9 @@ class OddsClient:
         params = {"apiKey": self.api_key, **{k: v for k, v in params.items() if v is not None}}
         r = requests.get(f"{ODDS_BASE}{path}", params=params, timeout=self.timeout)
         self.calls += 1
+        if r.status_code >= 400:
+            # never echo the key: requests' own message includes the full URL
+            raise requests.HTTPError(f"{r.status_code} {r.reason} for {redact(r.url, self.api_key)}")
         h = r.headers
         if h.get("x-requests-remaining") is not None:
             self.remaining = int(float(h["x-requests-remaining"]))
@@ -437,7 +491,8 @@ def consensus_props(props: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def score_lines(stv: M.State, slate: list[GameSim], lines_by_game: dict, cal: dict, use_cal: bool,
-                margin: float = 0.0, bias: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+                margin: float = 0.0, bias: dict | None = None,
+                recent: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """lines_by_game: (away, home) -> consensus_props frame. Returns (scored rows, unmatched names).
     bias: market -> mean lean of the model's P(over), subtracted before scoring (None = raw)."""
     idx = model_index(stv, slate)
@@ -463,6 +518,7 @@ def score_lines(stv: M.State, slate: list[GameSim], lines_by_game: dict, cal: di
             p_over = float(np.clip(p_raw - bias_for(bias, r.market, stv.players.loc[pid, "group"]),
                                    0.001, 0.999))
             qb_flag = gs.notes.get(team, {}).get("qb_uncertain")
+            vol_m, vol_r, role_flag = role_check(sp, r.market, pid, recent)
             sides = [("Over", p_over, r.p_mkt_over, r.best_over)]
             if r.devig == "two-sided":
                 sides.append(("Under", 1 - p_over, 1 - r.p_mkt_over, r.best_under))
@@ -481,22 +537,36 @@ def score_lines(stv: M.State, slate: list[GameSim], lines_by_game: dict, cal: di
                     p_plays=float(sp.get("p_play", 1.0)), books=r.n_books,
                     books_any=getattr(r, "books_any", r.n_books), devig=r.devig,
                     median=float(np.median(M.own_samples(sp, SIM_KEY[r.market]))), qb_flag=qb_flag,
+                    vol_model=vol_m, vol_recent=vol_r, role_flag=role_flag,
                     _key=key, _pid=pid, _market=r.market))
     return pd.DataFrame(rows), pd.DataFrame(missed)
 
 
-def triage(df: pd.DataFrame, review_edge: float = 0.12, wait_below: float = 0.90) -> pd.DataFrame:
-    """Tag each row: Review (edge so large it is more likely a model error), Wait (the player may
-    sit: re-run after the final injury report or inactives), Play otherwise."""
+def triage(df: pd.DataFrame, review_edge: float = 0.08, wait_below: float = 0.90) -> pd.DataFrame:
+    """Tag each row: Review (edge so large it is more likely a model error, or the simulated
+    volume is far from the player's recent usage), Wait (the player may sit, or the QB is
+    unsettled: re-run after the final report or inactives), Play otherwise."""
     if df.empty:
         return df
     d = df.copy()
     qb = d["qb_flag"].notna() if "qb_flag" in d else pd.Series(False, index=d.index)
-    d["tag"] = np.where(d["edge"] > review_edge, "Review",
+    role = d["role_flag"].notna() if "role_flag" in d else pd.Series(False, index=d.index)
+    big = d["edge"] > review_edge
+    d["tag"] = np.where(big | role, "Review",
                         np.where((d["p_plays"] < wait_below) | qb, "Wait", "Play"))
-    d["why"] = np.where(d["edge"] > review_edge, "edge too large: check role/injury inputs",
-                        np.where(qb, "QB uncertain",
-                                 np.where(d["p_plays"] < wait_below, "may sit: re-run after inactives", "")))
+    reasons = []
+    for i in d.index:
+        r = []
+        if big[i]:
+            r.append("edge too large")
+        if role[i]:
+            r.append(d.at[i, "role_flag"])
+        if qb[i]:
+            r.append("QB uncertain")
+        if d.at[i, "p_plays"] < wait_below:
+            r.append("may sit: re-run after inactives")
+        reasons.append("; ".join(r))
+    d["why"] = reasons
     return d
 
 
@@ -535,7 +605,8 @@ def contract_template() -> pd.DataFrame:
 
 
 def score_contracts(stv: M.State, slate: list[GameSim], contracts: pd.DataFrame, cal: dict,
-                    use_cal: bool, bias: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+                    use_cal: bool, bias: dict | None = None,
+                    recent: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Each contract 'X+' (threshold) priced YES and NO in cents: model P, EV per contract after
     DK's fee, and the side with the better EV. Names match across the whole slate."""
     all_names = {}
@@ -561,6 +632,7 @@ def score_contracts(stv: M.State, slate: list[GameSim], contracts: pd.DataFrame,
         p = float(np.clip(model_prob(sp, market, thr, cal, use_cal)
                           - bias_for(bias, market, stv.players.loc[pid, "group"]), 0.001, 0.999))
         qb_flag = by_key[key].notes.get(team, {}).get("qb_uncertain")
+        vol_m, vol_r, role_flag = role_check(sp, market, pid, recent)
         for side, pm, px in [("YES", p, r.yes_c), ("NO", 1 - p, r.no_c)]:
             if pd.isna(px) or not 1 <= float(px) <= 99:
                 continue
@@ -569,11 +641,12 @@ def score_contracts(stv: M.State, slate: list[GameSim], contracts: pd.DataFrame,
                              market=MARKET_LABEL[market], threshold=int(thr) if market != "anytime_td" else 1,
                              side=side, price_c=float(px), p_model=pm, ev_c=100 * ev,
                              dk_max_c=(lambda m: round(m * 100) if m else None)(PR.max_buy_price(pm)),
-                             p_plays=float(sp.get("p_play", 1.0)), qb_flag=qb_flag, _pid=pid, _market=market))
+                             p_plays=float(sp.get("p_play", 1.0)), qb_flag=qb_flag,
+                             vol_model=vol_m, vol_recent=vol_r, role_flag=role_flag, _pid=pid, _market=market))
     return pd.DataFrame(rows), pd.DataFrame(missed)
 
 
-def rank_contracts(rows: pd.DataFrame, n: int = 20, min_ev_c: float = 1.0, review_edge: float = 0.12,
+def rank_contracts(rows: pd.DataFrame, n: int = 20, min_ev_c: float = 1.0, review_edge: float = 0.08,
                    wait_below: float = 0.90) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Better side of each contract, tagged like the sportsbook board (edge = P - price), ranked by
     EV per contract after the fee. Returns (top n Play/Wait rows, Review rows)."""

@@ -81,6 +81,13 @@ def get_availability(season: int, week: int):
     return A.fit_before(train, (season, week))
 
 
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def get_recent_volume(season: int, week: int):
+    """Each player's mean carries / targets / attempts over his last 4 games (role check)."""
+    stats = D.load_player_stats([season - 1, season])
+    return S.recent_volume(stats, season, week)
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_weather(home, stadium_id, gameday, gametime, home_stadium_id):
     return W.kickoff_weather(home, stadium_id, gameday, gametime, home_stadium_id)
@@ -195,23 +202,25 @@ with tab_top:
     book_mode = source.startswith("Sportsbook")
     c1, c2, c3, c4 = st.columns(4)
     scan_n = c1.select_slider("Sims per team", [2000, 5000, 10000], value=5000)
-    review_pts = c2.slider("Send to review above (pts of edge)", 6, 25, 12,
-                           help="An edge this large is more often a stale input (role change, injury) than a "
-                                "mispriced line. Those rows are listed separately, not ranked.")
-    use_bias = c3.checkbox("Correct known model lean", value=True,
-                           help="Subtracts the README's 2026 holdout bias from P(over): receptions "
-                                "+3.4, receiving yds +2.9, passing yds +4.6 (QBs), rushing yds −4.5 (RBs only: "
-                                "the lean comes from RBs being over-fed when a teammate sits), ATD −0.3 pts. "
-                                "From six weeks of games, so rough. Raw edge is shown beside it.")
+    review_pts = c2.slider("Send to review above (pts of edge)", 4, 20, 8,
+                           help="An edge this large is more often a stale input (role change, injury) or model "
+                                "error than a mispriced line. Those rows are listed separately, not ranked.")
+    cal_lines = C.load(C.CONTESTED_PATH)
+    use_line_cal = c3.checkbox("Calibrate for posted lines", value=bool(cal_lines), disabled=not cal_lines,
+                               help="Uses a calibration fit only on thresholds near each player's recent median "
+                                    "(what books post), which also removes the model's average lean per market. "
+                                    "Off = the app's main calibration (fit on every threshold, ladders included).")
     weather_on = c4.checkbox("Kickoff wind forecasts", value=True)
-    bias = S.BIAS_V32 if use_bias else None
+    scan_cal = cal_lines if (use_line_cal and cal_lines) else cal
 
     if book_mode:
         key = odds_api_key()
         if not key:
             key = st.text_input("The Odds API key", type="password",
                                 help="Kept in this browser session only. To keep it, add ODDS_API_KEY to "
-                                     ".streamlit/secrets.toml (git-ignored) or the Streamlit Cloud secrets.")
+                                     ".streamlit/secrets.toml (git-ignored) or the Streamlit Cloud secrets.").strip()
+            if key and not S.looks_like_odds_key(key):
+                st.warning("That doesn't look like an Odds API key (32 letters and digits). Check what was pasted.")
         b1, b2, b3 = st.columns([2, 1, 2])
         mk_labels = b1.multiselect("Markets", list(S.ODDS_MARKETS),
                                    default=list(S.ODDS_MARKETS), format_func=lambda k: S.MARKET_LABEL[S.ODDS_MARKETS[k]])
@@ -251,7 +260,7 @@ with tab_top:
                     props=props, credits=cl.last_cost, remaining=cl.remaining,
                     unmatched_games=[f"{a} @ {h}" for a, h in gamedays if (a, h) not in ev_map])
             except Exception as e:
-                st.error(f"The Odds API request failed: {str(e)[:200]}")
+                st.error(f"The Odds API request failed: {S.redact(str(e), key)[:200]}")
                 fetch_ok = False
         if (do_fetch and fetch_ok) or do_rerun:
             st.session_state["scan_run"] = True
@@ -302,7 +311,8 @@ with tab_top:
         elif book_mode:
             if odds.get("unmatched_games"):
                 st.caption("No sportsbook event found for: " + ", ".join(odds["unmatched_games"]))
-            scored, missed = S.score_lines(stv, slate, odds["props"], cal, use_cal, margin_c / 100, bias)
+            scored, missed = S.score_lines(stv, slate, odds["props"], scan_cal, use_cal, margin_c / 100,
+                                           recent=get_recent_volume(SEASON, int(week)))
             scored = S.triage(scored, review_pts / 100)
             m1, m2 = st.columns(2)
             min_edge = m1.slider("Minimum edge (pts)", 0, 10, 2) / 100
@@ -317,12 +327,13 @@ with tab_top:
                 show = top.assign(**{
                     "Line": top["line"], "P model": (100 * top["p_model"]).round(1),
                     "P market": (100 * top["p_market"]).round(1), "Edge pts": (100 * top["edge"]).round(1),
-                    "Raw edge": (100 * top["edge_raw"]).round(1),
+                    "Volume model / last 4": [f"{m:.1f} / {r:.1f}" if pd.notna(r) else "" for m, r in
+                                              zip(top["vol_model"], top["vol_recent"])],
                     "Best price": top["best_price"].map(lambda x: "" if pd.isna(x) else f"{x:+.0f}"),
                     "EV at best (per $1)": top["ev_best"].round(3), "DK max ¢": top["dk_max_c"],
                     "P(plays)": (100 * top["p_plays"]).round(0), "Model median": top["median"].round(1)})
                 st.dataframe(show[["game", "player", "pos", "market", "Line", "side", "P model", "P market",
-                                   "Edge pts", "Raw edge", "Best price", "best_book", "EV at best (per $1)",
+                                   "Edge pts", "Volume model / last 4", "Best price", "best_book", "EV at best (per $1)",
                                    "DK max ¢", "Model median", "P(plays)", "books", "books_any", "devig", "tag", "why"]],
                              width="stretch")
                 st.caption("books = books with both sides at this line; books_any = books posting the player at any "
@@ -333,17 +344,18 @@ with tab_top:
                     st.session_state.setdefault("ledger", []).extend(ledger_rows_from_top(top, "book"))
                     st.toast(f"Logged {len(top)} rows")
             rq = S.review_queue(scored)
-            with st.expander(f"Review queue — {len(rq)} edges above {review_pts} pts (likely stale inputs)"):
+            with st.expander(f"Review queue — {len(rq)} rows (edge above {review_pts} pts, or simulated "
+                             "volume far from recent usage)"):
                 if len(rq):
                     st.dataframe(rq.assign(edge=(100 * rq["edge"]).round(1))[
-                        ["game", "player", "market", "line", "side", "p_model", "p_market", "edge", "p_plays"]],
-                        hide_index=True, width="stretch")
+                        ["game", "player", "market", "line", "side", "p_model", "p_market", "edge", "vol_model",
+                         "vol_recent", "p_plays", "why"]], hide_index=True, width="stretch")
             if len(missed):
                 with st.expander(f"{len(missed)} posted lines with no modeled player (name mismatch or off the roster)"):
                     st.dataframe(missed, hide_index=True, width="stretch")
         else:
             rows, missed = S.score_contracts(stv, slate, st.session_state.get("contracts", pd.DataFrame()),
-                                             cal, use_cal, bias)
+                                             scan_cal, use_cal, recent=get_recent_volume(SEASON, int(week)))
             top, review = S.rank_contracts(rows, 20, min_ev_c=margin_c, review_edge=review_pts / 100)
             st.subheader(f"Top {len(top)} contracts (EV ≥ {margin_c}¢ after fee)")
             if top.empty:
@@ -357,9 +369,9 @@ with tab_top:
                     st.session_state.setdefault("ledger", []).extend(ledger_rows_from_top(top, "dk"))
                     st.toast(f"Logged {len(top)} rows")
             if len(review):
-                with st.expander(f"Review queue — {len(review)} contracts with edge above {review_pts} pts"):
+                with st.expander(f"Review queue — {len(review)} contracts (edge above {review_pts} pts or role mismatch)"):
                     st.dataframe(review[["game", "player", "market", "threshold", "side", "price_c", "p_model",
-                                         "ev_c"]], hide_index=True, width="stretch")
+                                         "ev_c", "vol_model", "vol_recent", "why"]], hide_index=True, width="stretch")
             if len(missed):
                 with st.expander(f"{len(missed)} rows not priced"):
                     st.dataframe(missed, hide_index=True, width="stretch")
@@ -618,7 +630,9 @@ with tab_notes:
 2. Implied points + spread + team tendency (+ wind) → plays, pass share, expected TDs (all fitted). Implied points
    relative to the team's usual level also scale yards per carry and per catch (slope estimated within team-season).
 3. Each player's carry/target share: empirical-Bayes posterior with a role prior (RB1, WR2…), recency-weighted,
-   plus estimated game-to-game volatility. OUT players' volume moves to his position group. Before inactives,
+   plus estimated game-to-game volatility. Carries (v3.3) are split by a choice-set fit on the current team's
+   games: a back's share in a game is his strength over the strengths of the backs who were actually on the field,
+   so a backup's games as the starter's replacement no longer dilute the starter. OUT players' volume moves to his position group. Before inactives,
    every other player plays in each sim with a fitted probability (injury report, practice status, whether he
    played the last game, recent snap share); in sims where he sits, his volume moves to his group. His own props
    are priced on the sims in which he plays.

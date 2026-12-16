@@ -17,6 +17,10 @@ import pandas as pd
 from scipy.optimize import minimize
 
 CAL_PATH = Path(__file__).with_name("calibration.json")
+# Fit on contested rows only (thresholds near the player's recent median, like posted book
+# lines). Wrong for ladders and tails, which is why the app's main calibration does not use it;
+# right for the Top 20 scanner, which only prices posted lines.
+CONTESTED_PATH = Path(__file__).with_name("calibration_contested.json")
 
 
 def _logit(p):
@@ -41,8 +45,9 @@ def fit(df: pd.DataFrame, col: str = "p_model", contested_only: bool = False) ->
     return out
 
 
-def load() -> dict:
-    return json.loads(CAL_PATH.read_text()) if CAL_PATH.exists() else {}
+def load(path: Path | None = None) -> dict:
+    path = CAL_PATH if path is None else Path(path)
+    return json.loads(path.read_text()) if path.exists() else {}
 
 
 def apply(p, market: str, cal: dict | None = None):
@@ -55,7 +60,9 @@ def apply(p, market: str, cal: dict | None = None):
 
 
 if __name__ == "__main__":
+    # python -m gambit.calibrate <backtest.parquet> [--contested]
     df = pd.read_parquet(sys.argv[1])
-    cal = fit(df)
-    CAL_PATH.write_text(json.dumps(cal, indent=2))
+    contested = "--contested" in sys.argv[2:]
+    cal = fit(df, contested_only=contested)
+    (CONTESTED_PATH if contested else CAL_PATH).write_text(json.dumps(cal, indent=2))
     print(json.dumps(cal, indent=2))
