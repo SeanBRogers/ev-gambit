@@ -151,8 +151,11 @@ default inputs, prices each posted line, and ranks the gap between the model and
   `.streamlit/secrets.toml`, which is git-ignored, or the environment; or typed in for the
   session), or DraftKings Predictions contracts pasted or uploaded as a CSV
   (`player, market, threshold, yes_c, no_c`; threshold is the X+ number).
+- **Books**: defaults to DraftKings, FanDuel, BetMGM, Caesars (`williamhill_us`) and Fanatics;
+  up to 10 books cost the same as one region.
 - **Market probability**: each book's Over/Under pair is de-vigged proportionally, then averaged
-  across books at the line most books post. Anytime TD is usually posted Yes-only, so its vig
+  across books at the line most books post. Books posting a different line are left out of that
+  average: `books` counts the books used, `books_any` the books posting the player at all. Anytime TD is usually posted Yes-only, so its vig
   stays in (edge on Yes is understated; No is not offered).
 - **Inputs**: report Out/Doubtful plus roster status; the active QB with the most weighted
   dropbacks; fitted P(plays) for everyone else; the books' current spread/total when fetched
@@ -161,7 +164,8 @@ default inputs, prices each posted line, and ranks the gap between the model and
   A returning QB with more dropbacks than the default starter is **not** guessed: that team's
   rows are tagged Wait.
 - **Known lean**: on by default, the README's 2026 holdout bias (v3.2, contested lines) is
-  subtracted from P(over) before ranking, because otherwise the list fills with receiving unders
+  subtracted from P(over) before ranking, by position: rushing for RBs only (the lean comes from
+  RBs being over-fed when a teammate sits, which says nothing about QB scrambles), passing for QBs, because otherwise the list fills with receiving unders
   and rushing overs that the model is known to over-like. Six weeks of data: rough. Raw edge is
   shown beside it.
 - **Triage**: an edge above the review threshold (default 12 pts) goes to a review queue, not

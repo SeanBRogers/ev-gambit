@@ -21,6 +21,7 @@ error, so anything above the review threshold goes to a separate queue, not the 
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
@@ -57,8 +58,34 @@ LABEL_MARKET = {v.lower(): k for k, v in MARKET_LABEL.items()} | {k: k for k in 
 # Mean (model P - outcome) on contested lines, 2026 holdout weeks 1-6, v3.2 with live information
 # (README, "Known limits"). Negative = the model's Over probability runs low. Subtracting it from
 # P(over) removes the average lean; the estimates come from six weeks, so treat them as rough.
-BIAS_V32 = {"receptions": -0.034, "rec_yds": -0.029, "rush_yds": 0.045, "pass_yds": -0.046,
-            "anytime_td": 0.003}
+# market -> {position group: bias}. The rushing lean comes from a sitting player's volume going to
+# his modeled teammates, which over-feeds RBs; nothing like it applies to QB scrambles or WR
+# end-arounds, so rushing is corrected for RBs only. Passing yards applies to the QB.
+BIAS_V32 = {
+    "receptions": {"WR": -0.034, "TE": -0.034, "RB": -0.034},
+    "rec_yds": {"WR": -0.029, "TE": -0.029, "RB": -0.029},
+    "rush_yds": {"RB": 0.045},
+    "pass_yds": {"QB": -0.046},
+    "anytime_td": {"WR": 0.003, "TE": 0.003, "RB": 0.003},
+}
+
+# Default books for the sportsbook board (The Odds API keys; Caesars is williamhill_us).
+# Up to 10 bookmakers cost the same as one region per market.
+DEFAULT_BOOKS = "draftkings,fanduel,betmgm,williamhill_us,fanatics"
+
+
+def bias_for(bias: dict | None, market: str, group: str) -> float:
+    """Lean to subtract from P(over) for this market and position group (0 when not covered).
+    Accepts {market: float} as well as {market: {group: float}}."""
+    b = (bias or {}).get(market, 0.0)
+    return float(b.get(group, 0.0)) if isinstance(b, dict) else float(b)
+
+
+def credits_per_fetch(n_games: int, n_markets: int, regions: str, bookmakers: str | None) -> int:
+    """Props cost markets x regions per event; with bookmakers, each group of 10 counts as a region."""
+    n_reg = math.ceil(len([b for b in bookmakers.split(",") if b.strip()]) / 10) if bookmakers \
+        else len(regions.split(","))
+    return n_games * n_markets * n_reg
 
 # The Odds API team names -> nflverse abbreviations
 TEAM_ABBR = {
@@ -371,6 +398,7 @@ def consensus_props(props: pd.DataFrame) -> pd.DataFrame:
     p = p.dropna(subset=["point"])
     rows = []
     for (player, market), d in p.groupby(["player", "market"]):
+        books_any = d["book"].nunique()
         books_at = d.groupby("point")["book"].nunique()
         if books_at.empty:
             continue
@@ -400,7 +428,7 @@ def consensus_props(props: pd.DataFrame) -> pd.DataFrame:
                     b = s.map(american_profit).idxmax()
                     best[side] = (float(s[b]), b)
         rows.append(dict(player=player, market=market, line=point, p_mkt_over=p_over, devig=devig,
-                         n_books=n_books, best_over=best.get("Over"), best_under=best.get("Under")))
+                         n_books=n_books, books_any=books_any, best_over=best.get("Over"), best_under=best.get("Under")))
     return pd.DataFrame(rows)
 
 
@@ -432,7 +460,8 @@ def score_lines(stv: M.State, slate: list[GameSim], lines_by_game: dict, cal: di
             p_raw = model_prob(sp, r.market, r.line, cal, use_cal)
             if p_raw is None:
                 continue
-            p_over = float(np.clip(p_raw - (bias or {}).get(r.market, 0.0), 0.001, 0.999))
+            p_over = float(np.clip(p_raw - bias_for(bias, r.market, stv.players.loc[pid, "group"]),
+                                   0.001, 0.999))
             qb_flag = gs.notes.get(team, {}).get("qb_uncertain")
             sides = [("Over", p_over, r.p_mkt_over, r.best_over)]
             if r.devig == "two-sided":
@@ -449,7 +478,8 @@ def score_lines(stv: M.State, slate: list[GameSim], lines_by_game: dict, cal: di
                     side=side_label, p_model=pm, p_market=pk, edge=pm - pk, edge_raw=raw - pk,
                     best_price=price, best_book=book, ev_best=ev,
                     dk_max_c=round(dk_max * 100) if dk_max else None,
-                    p_plays=float(sp.get("p_play", 1.0)), books=r.n_books, devig=r.devig,
+                    p_plays=float(sp.get("p_play", 1.0)), books=r.n_books,
+                    books_any=getattr(r, "books_any", r.n_books), devig=r.devig,
                     median=float(np.median(M.own_samples(sp, SIM_KEY[r.market]))), qb_flag=qb_flag,
                     _key=key, _pid=pid, _market=r.market))
     return pd.DataFrame(rows), pd.DataFrame(missed)
@@ -528,8 +558,8 @@ def score_contracts(stv: M.State, slate: list[GameSim], contracts: pd.DataFrame,
             missed.append(dict(player=r.player, market=r.market, why="not the default starting QB"))
             continue
         thr = 1 if market == "anytime_td" else float(r.threshold)
-        p = float(np.clip(model_prob(sp, market, thr, cal, use_cal) - (bias or {}).get(market, 0.0),
-                          0.001, 0.999))
+        p = float(np.clip(model_prob(sp, market, thr, cal, use_cal)
+                          - bias_for(bias, market, stv.players.loc[pid, "group"]), 0.001, 0.999))
         qb_flag = by_key[key].notes.get(team, {}).get("qb_uncertain")
         for side, pm, px in [("YES", p, r.yes_c), ("NO", 1 - p, r.no_c)]:
             if pd.isna(px) or not 1 <= float(px) <= 99:

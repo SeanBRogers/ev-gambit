@@ -200,7 +200,8 @@ with tab_top:
                                 "mispriced line. Those rows are listed separately, not ranked.")
     use_bias = c3.checkbox("Correct known model lean", value=True,
                            help="Subtracts the README's 2026 holdout bias from P(over): receptions "
-                                "+3.4, receiving yds +2.9, passing yds +4.6, rushing yds −4.5, ATD −0.3 pts. "
+                                "+3.4, receiving yds +2.9, passing yds +4.6 (QBs), rushing yds −4.5 (RBs only: "
+                                "the lean comes from RBs being over-fed when a teammate sits), ATD −0.3 pts. "
                                 "From six weeks of games, so rough. Raw edge is shown beside it.")
     weather_on = c4.checkbox("Kickoff wind forecasts", value=True)
     bias = S.BIAS_V32 if use_bias else None
@@ -215,16 +216,17 @@ with tab_top:
         mk_labels = b1.multiselect("Markets", list(S.ODDS_MARKETS),
                                    default=list(S.ODDS_MARKETS), format_func=lambda k: S.MARKET_LABEL[S.ODDS_MARKETS[k]])
         regions = b2.selectbox("Regions", ["us", "us2", "us,us2"], index=0)
-        books = b3.text_input("Bookmakers (optional, replaces regions)", placeholder="draftkings,fanduel,betmgm",
-                              help="Comma-separated Odds API bookmaker keys. More books = steadier consensus.")
+        books = b3.text_input("Bookmakers (replaces regions; clear to use regions)", value=S.DEFAULT_BOOKS,
+                              help="Comma-separated Odds API keys (Caesars = williamhill_us). More books = steadier "
+                                   "consensus; up to 10 books cost the same as one region.")
         use_book_lines = st.checkbox("Use the books' current spread/total for the sims", value=True,
                                      help="Otherwise nflverse's schedule line, which can lag.")
         n_ev = int(games_all["spread_line"].notna().sum())
-        n_reg = 1 if books else len(regions.split(","))
-        est = n_ev * len(mk_labels) * n_reg + (2 * n_reg if use_book_lines else 0)
-        st.caption(f"Estimated cost per fetch ≈ {est} credits ({n_ev} games × {len(mk_labels)} markets × "
-                   f"{n_reg} region{'s' if n_reg > 1 else ''}; event list is free). Usage is read back from "
-                   "the API after the fetch. Re-ranking reuses the fetched lines at no cost.")
+        est = S.credits_per_fetch(n_ev, len(mk_labels), regions, books.strip() or None) \
+            + (S.credits_per_fetch(1, 2, regions, books.strip() or None) if use_book_lines else 0)
+        st.caption(f"Estimated cost per fetch ≈ {est} credits ({n_ev} games × {len(mk_labels)} markets, "
+                   "each region or group of 10 books counted once; event list is free). Usage is read back "
+                   "from the API after the fetch. Re-ranking reuses the fetched lines at no cost.")
         cached = st.session_state.get("scan_odds")
         if cached and cached.get("week") == int(week):
             st.caption(f"Lines in memory: fetched {cached['fetched_at']} · {cached['credits']} credits used · "
@@ -321,9 +323,10 @@ with tab_top:
                     "P(plays)": (100 * top["p_plays"]).round(0), "Model median": top["median"].round(1)})
                 st.dataframe(show[["game", "player", "pos", "market", "Line", "side", "P model", "P market",
                                    "Edge pts", "Raw edge", "Best price", "best_book", "EV at best (per $1)",
-                                   "DK max ¢", "Model median", "P(plays)", "books", "devig", "tag", "why"]],
+                                   "DK max ¢", "Model median", "P(plays)", "books", "books_any", "devig", "tag", "why"]],
                              width="stretch")
-                st.caption("P market = de-vigged average across books (one-sided ATD keeps its vig, so its edge is "
+                st.caption("books = books with both sides at this line; books_any = books posting the player at any "
+                           "line. P market = de-vigged average across books (one-sided ATD keeps its vig, so its edge is "
                            "understated). DK max ¢ = most to pay for that side on DK Predictions after the fee and "
                            "your margin. Wait = he may sit or the QB is unsettled: re-run after the final report.")
                 if st.button("Add these to the ledger"):
