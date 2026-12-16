@@ -105,7 +105,7 @@ def test_triage_and_top_plays():
 class _FakeState:
     def __init__(self):
         self.players = pd.DataFrame({"name": ["Blake Corum", "Matthew Stafford"],
-                                     "position": ["RB", "QB"]}, index=["c", "q"])
+                                     "position": ["RB", "QB"], "group": ["RB", "QB"]}, index=["c", "q"])
 
 
 def _fake_slate():
@@ -175,3 +175,43 @@ def test_rank_contracts_picks_better_side():
     rows, _ = S.score_contracts(st, slate, c, cal={}, use_cal=False)
     top, review = S.rank_contracts(rows, min_ev_c=-100, review_edge=1.0)
     assert len(top) == 1 and top.iloc[0]["ev_c"] == rows["ev_c"].max()
+
+
+def test_bias_for_is_position_scoped():
+    assert S.bias_for(S.BIAS_V32, "rush_yds", "RB") == 0.045
+    assert S.bias_for(S.BIAS_V32, "rush_yds", "QB") == 0.0      # QB scrambles are not corrected
+    assert S.bias_for(S.BIAS_V32, "pass_yds", "QB") == -0.046
+    assert S.bias_for(S.BIAS_V32, "receptions", "QB") == 0.0
+    assert S.bias_for({"rush_yds": 0.02}, "rush_yds", "QB") == 0.02   # flat form still accepted
+    assert S.bias_for(None, "rush_yds", "RB") == 0.0
+
+
+def test_qb_rushing_line_not_bias_corrected():
+    st, slate = _FakeState(), _fake_slate()
+    rng = np.random.default_rng(3)
+    slate[0].sims["LA"]["q"]["rush_yds"] = rng.normal(8, 6, 4000).round()
+    ev = {"bookmakers": [{"title": "DK", "markets": [{"key": "player_rush_yds", "outcomes": [
+        {"name": "Over", "description": "Matthew Stafford", "price": -110, "point": 6.5},
+        {"name": "Under", "description": "Matthew Stafford", "price": -110, "point": 6.5}]}]}]}
+    lines = {("DAL", "LA"): S.consensus_props(S.parse_props(ev))}
+    rows, _ = S.score_lines(st, slate, lines, cal={}, use_cal=False, bias=S.BIAS_V32)
+    o = rows[rows.side == "Over"].iloc[0]
+    assert o["edge"] == pytest.approx(o["edge_raw"])
+
+
+def test_credits_per_fetch():
+    assert S.credits_per_fetch(16, 5, "us", S.DEFAULT_BOOKS) == 80        # 5 books = one region
+    assert S.credits_per_fetch(16, 5, "us,us2", None) == 160
+    assert S.credits_per_fetch(16, 5, "us", ",".join(f"b{i}" for i in range(11))) == 160
+
+
+def test_books_any_counts_books_at_any_line():
+    ev = {"bookmakers": [
+        {"title": "A", "markets": [{"key": "player_reception_yds", "outcomes": [
+            {"name": "Over", "description": "X Y", "price": -110, "point": 48.5},
+            {"name": "Under", "description": "X Y", "price": -110, "point": 48.5}]}]},
+        {"title": "B", "markets": [{"key": "player_reception_yds", "outcomes": [
+            {"name": "Over", "description": "X Y", "price": -110, "point": 49.5},
+            {"name": "Under", "description": "X Y", "price": -110, "point": 49.5}]}]}]}
+    c = S.consensus_props(S.parse_props(ev)).iloc[0]
+    assert c["n_books"] == 1 and c["books_any"] == 2
