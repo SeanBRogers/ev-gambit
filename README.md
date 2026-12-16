@@ -142,6 +142,48 @@ Calibration was **not** refit: refitting it on v3.2's 2025 output was marginally
 What this does **not** know: contract settlement when a player sits. The Price tab asks. A
 sportsbook voids the prop. Whether DraftKings Predictions resolves it NO is not verified here.
 
+## v3.3 (Dec 15, 2026) — who gets the carries
+
+**The bug.** A player's carry share was "his share of team runs in the games he played", from any
+team, then renormalized across the roster. A backup's share therefore included the games the
+starter missed, and a new arrival brought his old team's share, so the roster's shares summed past
+the group total and renormalizing took the excess from the starter. Week 15 2026: Gibbs 0.51 of
+Detroit's RB carries modeled vs 0.61 over the last four games, Skattebo 0.40 vs 0.53. The live
+scanner's review queue was full of lead-back rushing unders.
+
+**The fix.** Carries are split by a choice-set (conditional-logit) fit on the current team's
+games only: a back's share of a game's RB carries is his strength over the strengths of the backs
+actually present, shrunk toward the role prior (MM updates). Players back on the team but absent
+from recent games are fit on the same footing without moving the roster's values. Targets keep the
+v3.2 split.
+
+**Walk-forward, `report+status+avail`.** Tuned on 2025 weeks 2-18 (five variants), judged on 2026
+weeks 7-14, which no version was fit on. Contested-line Brier, raw (`results/v33_tuning_2025.csv`,
+`results/v33_vs_v32.csv`):
+
+| Market | 2025 v3.2 → v3.3 | 2026 wks 7-14, v3.3 − v3.2 (each with its own 2025 calibration), 95% CI |
+|---|---|---|
+| Rushing yards | 0.22989 → 0.22864 | −0.0005 [−0.0055, +0.0046] |
+| Receptions | 0.22369 → 0.22382 | −0.0003 [−0.0008, +0.0002] |
+| Receiving yards | 0.22953 → 0.22988 | +0.0001 [−0.0005, +0.0008] |
+| Passing yards | 0.22060 → 0.22033 | −0.0009 [−0.0017, −0.0001] (carries change only; treat as noise) |
+| Anytime TD | 0.15869 → 0.15886 | 0.0000 [−0.0005, +0.0006] |
+
+Rushing improves on 2025; on the 2026 holdout no market is measurably worse and none is measurably
+better. By role (2026 holdout, contested RB rushing, calibrated), the mean lean p − outcome moves
+from −4.6 to −3.4 pts for lead backs (15+ carries over the last 3 games) and from +5.8 to +3.4
+for backups: the right direction, not a cure. Lead backs remain under-predicted.
+
+Rejected: applying the same split to targets (2025 receptions +0.0011, receiving yards +0.0007),
+and faster recency for shares (decay 0.80 and 0.70 were worse in every market).
+
+Calibration (`calibration.json`) was refit on the v3.3 2025 backtest. A second map,
+`calibration_contested.json`, is fit on contested rows only and used by the Top 20 scanner: its
+slopes (receiving yards 0.71, rushing 0.76, receptions 0.79, passing 0.91) confirm the model is
+overconfident near the line. On 2026 contested rows it removes most of the lean (rushing −1.0 →
+−0.2 pts, passing −1.9 → 0.0, receptions −1.5 → −0.5) but not receiving yards (−3.0 → −2.6), with
+no market's Brier change distinguishable from zero.
+
 ## Top 20 scanner (Dec 2026)
 
 The **Top 20** tab (`gambit/slate.py`) simulates every open game of the week with the Slate tab's
@@ -160,16 +202,20 @@ default inputs, prices each posted line, and ranks the gap between the model and
 - **Inputs**: report Out/Doubtful plus roster status; the active QB with the most weighted
   dropbacks; fitted P(plays) for everyone else; the books' current spread/total when fetched
   (else nflverse); kickoff wind for open-air games. Unlike the Slate tab, skill players back on
-  the active roster but absent from recent games are added automatically with their P(plays).
+  the active roster this week and inactive or on a reserve list in one of the last three weeks are
+  added automatically with their P(plays).
   A returning QB with more dropbacks than the default starter is **not** guessed: that team's
   rows are tagged Wait.
-- **Known lean**: on by default, the README's 2026 holdout bias (v3.2, contested lines) is
-  subtracted from P(over) before ranking, by position: rushing for RBs only (the lean comes from
-  RBs being over-fed when a teammate sits, which says nothing about QB scrambles), passing for QBs, because otherwise the list fills with receiving unders
-  and rushing overs that the model is known to over-like. Six weeks of data: rough. Raw edge is
-  shown beside it.
-- **Triage**: an edge above the review threshold (default 12 pts) goes to a review queue, not
-  the list: a gap that large is more often a stale input than a bad line. Wait = the player may
+- **Calibration for posted lines**: on by default, the scanner prices with
+  `calibration_contested.json` (above) instead of the main calibration, which removes most of the
+  model's average lean on lines near 50/50 and shrinks its overconfidence there.
+- **Role check**: each line compares the simulated volume (carries, targets, attempts, touches)
+  with the player's average over his last four games. Below 75% or above 133% sends the row to
+  review: the share model still lags role changes (Week 15 2026: Gibbs 12.5 carries modeled vs
+  20.8 recent, Corum 14 vs 19.8).
+- **Triage**: an edge above the review threshold (default 8 pts) or a role-check mismatch goes to
+  a review queue, not the list: a gap that large is more often a stale input or a model error than
+  a bad line. Wait = the player may
   sit (P(plays) < 90%) or the QB is unsettled. Play = everything else.
 - **Cost**: about games × markets × regions credits per fetch (≈80 for a 16-game slate, five
   markets, one region). Re-scanning reuses the fetched lines. 16 games × 5,000 sims takes
@@ -192,6 +238,10 @@ python -m gambit.calibrate backtest_2025_2_18.parquet   # refit calibration (do 
 
 ## Known limits (honest list)
 
+- **Lead backs are still under-predicted** (2026 holdout, contested rushing, lean −3.4 pts after
+  v3.3) and **QBs are priced alike**: no QB-specific passing or rushing effect, so backups' passing
+  overs, stars' passing unders, pocket QBs' rushing overs and mobile QBs' rushing unders are model
+  artifacts. The scanner's role check and review queue catch most of these; treat them as such.
 - **Live receiving markets still run a little low**: 2026 contested receptions −3.4 pts and
   receiving yards −2.9 pts after v3.2. Practice-squad elevations and players with no recent snaps
   are still invisible. A sitting player's volume all goes to modeled teammates in his group,
