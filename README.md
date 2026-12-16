@@ -142,6 +142,38 @@ Calibration was **not** refit: refitting it on v3.2's 2025 output was marginally
 What this does **not** know: contract settlement when a player sits. The Price tab asks. A
 sportsbook voids the prop. Whether DraftKings Predictions resolves it NO is not verified here.
 
+## Top 20 scanner (Dec 2026)
+
+The **Top 20** tab (`gambit/slate.py`) simulates every open game of the week with the Slate tab's
+default inputs, prices each posted line, and ranks the gap between the model and the market.
+
+- **Prices**: either sportsbook player props from The Odds API (optional key: `ODDS_API_KEY` in
+  `.streamlit/secrets.toml`, which is git-ignored, or the environment; or typed in for the
+  session), or DraftKings Predictions contracts pasted or uploaded as a CSV
+  (`player, market, threshold, yes_c, no_c`; threshold is the X+ number).
+- **Market probability**: each book's Over/Under pair is de-vigged proportionally, then averaged
+  across books at the line most books post. Anytime TD is usually posted Yes-only, so its vig
+  stays in (edge on Yes is understated; No is not offered).
+- **Inputs**: report Out/Doubtful plus roster status; the active QB with the most weighted
+  dropbacks; fitted P(plays) for everyone else; the books' current spread/total when fetched
+  (else nflverse); kickoff wind for open-air games. Unlike the Slate tab, skill players back on
+  the active roster but absent from recent games are added automatically with their P(plays).
+  A returning QB with more dropbacks than the default starter is **not** guessed: that team's
+  rows are tagged Wait.
+- **Known lean**: on by default, the README's 2026 holdout bias (v3.2, contested lines) is
+  subtracted from P(over) before ranking, because otherwise the list fills with receiving unders
+  and rushing overs that the model is known to over-like. Six weeks of data: rough. Raw edge is
+  shown beside it.
+- **Triage**: an edge above the review threshold (default 12 pts) goes to a review queue, not
+  the list: a gap that large is more often a stale input than a bad line. Wait = the player may
+  sit (P(plays) < 90%) or the QB is unsettled. Play = everything else.
+- **Cost**: about games × markets × regions credits per fetch (≈80 for a 16-game slate, five
+  markets, one region). Re-scanning reuses the fetched lines. 16 games × 5,000 sims takes
+  ~3 s; forecasts are fetched in parallel.
+- **What it is not**: an edge here is the model disagreeing with the market, not proof of value.
+  The list is untested against closing lines; log it to the ledger and grade CLV before
+  trusting it.
+
 ## Run it
 
 ```bash
