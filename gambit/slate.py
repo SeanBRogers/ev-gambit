@@ -420,7 +420,8 @@ def consensus_game_lines(odds: list) -> dict:
 
 
 def parse_props(event: dict) -> pd.DataFrame:
-    """Long table: book, market, player, side (Over/Under/Yes/No), point, price (American)."""
+    """Long table: book (title), book_key (The Odds API key), market, player, side
+    (Over/Under/Yes/No), point, price (American)."""
     rows = []
     for bk in event.get("bookmakers", []):
         for mk in bk.get("markets", []):
@@ -431,9 +432,9 @@ def parse_props(event: dict) -> pd.DataFrame:
                 player = o.get("description")
                 if not player or o.get("price") is None:
                     continue
-                rows.append(dict(book=bk.get("title", bk.get("key")), market=market, player=player,
-                                 side=o.get("name"), point=o.get("point"), price=float(o["price"])))
-    return pd.DataFrame(rows, columns=["book", "market", "player", "side", "point", "price"])
+                rows.append(dict(book=bk.get("title", bk.get("key")), book_key=bk.get("key", ""), market=market,
+                                 player=player, side=o.get("name"), point=o.get("point"), price=float(o["price"])))
+    return pd.DataFrame(rows, columns=["book", "book_key", "market", "player", "side", "point", "price"])
 
 
 def consensus_props(props: pd.DataFrame) -> pd.DataFrame:
@@ -519,13 +520,15 @@ def score_lines(stv: M.State, slate: list[GameSim], lines_by_game: dict, cal: di
                                    0.001, 0.999))
             qb_flag = gs.notes.get(team, {}).get("qb_uncertain")
             vol_m, vol_r, role_flag = role_check(sp, r.market, pid, recent)
-            sides = [("Over", p_over, r.p_mkt_over, r.best_over)]
+            ps_over = getattr(r, "p_sharp_over", np.nan)       # sharp no-vig, same line only
+            sides = [("Over", p_over, r.p_mkt_over, r.best_over, ps_over)]
             if r.devig == "two-sided":
-                sides.append(("Under", 1 - p_over, 1 - r.p_mkt_over, r.best_under))
-            for side, pm, pk, best in sides:
+                sides.append(("Under", 1 - p_over, 1 - r.p_mkt_over, r.best_under, 1 - ps_over))
+            for side, pm, pk, best, psh in sides:
                 raw = p_raw if side == "Over" else 1 - p_raw
                 price, book = best if best else (np.nan, "")
                 ev = pm * american_profit(price) - (1 - pm) if best else np.nan
+                ev_sh = psh * american_profit(price) - (1 - psh) if (best and pd.notna(psh)) else np.nan
                 dk_max = PR.max_buy_price(pm, margin)
                 side_label = ("Yes" if side == "Over" else "No") if r.market == "anytime_td" else side
                 rows.append(dict(
@@ -533,6 +536,7 @@ def score_lines(stv: M.State, slate: list[GameSim], lines_by_game: dict, cal: di
                     pos=stv.players.loc[pid, "position"], market=MARKET_LABEL[r.market], line=r.line,
                     side=side_label, p_model=pm, p_market=pk, edge=pm - pk, edge_raw=raw - pk,
                     best_price=price, best_book=book, ev_best=ev,
+                    p_sharp=psh, edge_vs_sharp=pm - psh if pd.notna(psh) else np.nan, ev_vs_sharp=ev_sh,
                     dk_max_c=round(dk_max * 100) if dk_max else None,
                     p_plays=float(sp.get("p_play", 1.0)), books=r.n_books,
                     books_any=getattr(r, "books_any", r.n_books), devig=r.devig,

@@ -16,6 +16,7 @@ import datetime as dt
 import io
 import math
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -26,10 +27,14 @@ from gambit import calibrate as C
 from gambit import data as D
 from gambit import model as M
 from gambit import price as PR
+from gambit import research as R
 from gambit import slate as S
 from gambit import weather as W
 
 st.set_page_config(page_title="EV+ Gambit", page_icon="🏈", layout="wide")
+
+SNAP_PATH = Path("gambit_snapshots.csv")       # local line history (git-ignored); see the Lines expander
+HYPS = R.load_hypotheses()
 
 MARKETS = {
     "Rushing yards": ("rush_yds", "rush_yds"),
@@ -137,6 +142,11 @@ with st.sidebar:
     week = st.selectbox("Slate week", open_weeks or [18], index=0)
     margin_c = st.slider("Safety margin (¢ of edge required after fee)", 0, 6, 2,
                          help="Buffer for model error. Not estimated yet — set from your CLV log once it has a few hundred entries.")
+    cap_label = st.select_slider("Price cap (never lay more than)", ["-110", "-130", "-150", "-175", "-200",
+                                                                     "-250", "-300", "off"], value="-200",
+                                 help="Rows priced worse than this are dropped from the Top 20 (sportsbook: best "
+                                      "price; DK: contract price plus fee vs the cap's implied probability).")
+    price_cap = None if cap_label == "off" else float(cap_label)
     n_sims = st.select_slider("Simulations", [5000, 10000, 20000], value=10000)
     use_cal = st.checkbox("Apply calibration (fit on 2025, validated on 2026)", value=True)
     if st.button("Refresh data"):
@@ -164,9 +174,10 @@ def odds_api_key() -> str:
     return k or os.environ.get("ODDS_API_KEY", "")
 
 
-def ledger_rows_from_top(top: pd.DataFrame, source: str) -> list[dict]:
+def ledger_rows_from_top(top: pd.DataFrame, source: str, tags: dict | None = None) -> list[dict]:
     """Top-list rows in the ledger's format: threshold is the X+ contract (line 62.5 -> 63),
-    p_model is P(YES) = P(stat >= threshold), side is YES/NO."""
+    p_model is P(YES) = P(stat >= threshold), side is YES/NO. tags: hypothesis / thesis / trust
+    written before the bet, applied to every row logged in this batch (edit per row in the Ledger)."""
     out = []
     now = dt.datetime.now().isoformat(timespec="seconds")
     for r in top.itertuples():
@@ -175,7 +186,8 @@ def ledger_rows_from_top(top: pd.DataFrame, source: str) -> list[dict]:
             thr = 1 if r.market == "Anytime TD" else math.ceil(r.line)
             p_yes = r.p_model if yes_side else 1 - r.p_model
             extra = dict(book_line=r.line, p_market=round(r.p_market, 4), edge=round(r.edge, 4),
-                         best_price=r.best_price, best_book=r.best_book)
+                         best_price=r.best_price, best_book=r.best_book,
+                         p_sharp=round(r.p_sharp, 4) if pd.notna(getattr(r, "p_sharp", np.nan)) else "")
             yes_px = no_px = ev_y = ev_n = ""
         else:
             thr = r.threshold
@@ -188,8 +200,39 @@ def ledger_rows_from_top(top: pd.DataFrame, source: str) -> list[dict]:
         out.append(dict(logged_at=now, game=r.game, player=r.player, market=r.market, threshold=thr,
                         p_model=round(p_yes, 4), p_plays=round(r.p_plays, 3), yes_price=yes_px, no_price=no_px,
                         ev_yes_c=ev_y, ev_no_c=ev_n, side="YES" if yes_side else "NO", entry_price="",
-                        closing_price="", result="", source=f"scanner ({source})", tag=r.tag) | extra)
+                        closing_price="", result="", source=f"scanner ({source})", tag=r.tag)
+                   | dict(hypothesis="", thesis="", trust="") | (tags or {}) | extra)
     return out
+
+
+def with_moves(top: pd.DataFrame, j: pd.DataFrame) -> pd.DataFrame:
+    """Join each row to its line history: line and P(over) change since the first fetch, and
+    whether that move was toward the row's side."""
+    top = top.copy()
+    top["line_move"], top["p_move"], top["n_snaps"], top["mkt_move"] = np.nan, np.nan, 0, ""
+    if j is None or j.empty or top.empty:
+        return top
+    jj = j.assign(_n=j["player"].map(S.norm_name)).set_index(["game", "_n", "market"])
+    for i, r in top.iterrows():
+        k = (r["game"], S.norm_name(r["player"]), r["_market"])
+        if k in jj.index:
+            m = jj.loc[k]
+            m = m.iloc[-1] if isinstance(m, pd.DataFrame) else m
+            top.at[i, "line_move"], top.at[i, "p_move"], top.at[i, "n_snaps"] = m["line_move"], m["p_move"], m["n_snaps"]
+            top.at[i, "mkt_move"] = R.side_move(r["side"], m["line_move"], m["p_move"]) if m["n_snaps"] > 1 else ""
+    return top
+
+
+def thesis_inputs(key: str) -> dict:
+    """Hypothesis tag, one-line thesis and 1-5 trust, written BEFORE the bet is logged."""
+    t1, t2, t3 = st.columns([2, 4, 1])
+    h = R.hypothesis_key(t1.selectbox("Hypothesis", R.hypothesis_options(HYPS), key=f"hyp_{key}",
+                                      help="Which standing hypothesis does this bet test? Edit gambit/hypotheses.json "
+                                           "to change the registry; a new hypothesis needs a mechanism, not a result."))
+    thesis = t2.text_input("Thesis (why this should be mispriced, one line)", key=f"thesis_{key}")
+    trust = t3.selectbox("Trust 1-5", [1, 2, 3, 4, 5], index=2, key=f"trust_{key}",
+                         help="Your gut, before the bet. The Ledger checks whether it predicts CLV.")
+    return dict(hypothesis=h, thesis=thesis, trust=trust)
 
 
 with tab_top:
@@ -228,11 +271,20 @@ with tab_top:
         books = b3.text_input("Bookmakers (replaces regions; clear to use regions)", value=S.DEFAULT_BOOKS,
                               help="Comma-separated Odds API keys (Caesars = williamhill_us). More books = steadier "
                                    "consensus; up to 10 books cost the same as one region.")
+        sharp_in = st.text_input("Sharp reference books (no-vig benchmark, kept out of the consensus)",
+                                 value=R.DEFAULT_SHARP,
+                                 help="The Odds API keys, e.g. pinnacle, novig, kalshi, polymarket. Fetched with the "
+                                      "books above (10 books cost one region). Not every sharp book posts NFL props: "
+                                      "rows without a same-line sharp read show P sharp blank. Needs the bookmakers "
+                                      "list above (not regions).")
+        sharp_keys = {b.strip() for b in sharp_in.split(",") if b.strip()}
+        soft_list = [b.strip() for b in books.split(",") if b.strip()]
+        fetch_books = ",".join(dict.fromkeys(soft_list + sorted(sharp_keys))) if soft_list else None
         use_book_lines = st.checkbox("Use the books' current spread/total for the sims", value=True,
                                      help="Otherwise nflverse's schedule line, which can lag.")
         n_ev = int(games_all["spread_line"].notna().sum())
-        est = S.credits_per_fetch(n_ev, len(mk_labels), regions, books.strip() or None) \
-            + (S.credits_per_fetch(1, 2, regions, books.strip() or None) if use_book_lines else 0)
+        est = S.credits_per_fetch(n_ev, len(mk_labels), regions, fetch_books) \
+            + (S.credits_per_fetch(1, 2, regions, fetch_books) if use_book_lines else 0)
         st.caption(f"Estimated cost per fetch ≈ {est} credits ({n_ev} games × {len(mk_labels)} markets, "
                    "each region or group of 10 books counted once; event list is free). Usage is read back "
                    "from the API after the fetch. Re-ranking reuses the fetched lines at no cost.")
@@ -246,7 +298,7 @@ with tab_top:
                              disabled=not (cached and cached.get("week") == int(week)))
         fetch_ok = True
         if do_fetch:
-            cl = S.OddsClient(key, regions=regions, bookmakers=books.strip() or None)
+            cl = S.OddsClient(key, regions=regions, bookmakers=fetch_books)
             try:
                 with st.spinner("Fetching game lines and props…"):
                     gamedays = {(g.away_team, g.home_team): g.gameday for g in games_all.itertuples()}
@@ -254,11 +306,20 @@ with tab_top:
                     gl = S.consensus_game_lines(cl.game_lines()) if use_book_lines else {}
                     props = {}
                     for gkey, eid in ev_map.items():
-                        props[gkey] = S.consensus_props(S.parse_props(cl.event_props(eid, mk_labels)))
+                        soft, sharp = R.split_books(S.parse_props(cl.event_props(eid, mk_labels)), sharp_keys)
+                        props[gkey] = R.attach_sharp(S.consensus_props(soft), S.consensus_props(sharp))
+                now = dt.datetime.now()
                 st.session_state["scan_odds"] = dict(
-                    week=int(week), fetched_at=dt.datetime.now().strftime("%a %H:%M"), game_lines=gl,
+                    week=int(week), fetched_at=now.strftime("%a %H:%M"), game_lines=gl,
                     props=props, credits=cl.last_cost, remaining=cl.remaining,
                     unmatched_games=[f"{a} @ {h}" for a, h in gamedays if (a, h) not in ev_map])
+                # every fetch is a snapshot: the first one for a prop is its opening read (L-alpha)
+                snap = R.snapshot_frame(props, now.isoformat(timespec="seconds"), int(week))
+                try:
+                    st.session_state["snapshots"] = R.append_snapshots(SNAP_PATH, snap)
+                except OSError:
+                    prev = st.session_state.get("snapshots", pd.DataFrame(columns=R.SNAP_COLUMNS))
+                    st.session_state["snapshots"] = pd.concat([prev, snap], ignore_index=True)
             except Exception as e:
                 st.error(f"The Odds API request failed: {S.redact(str(e), key)[:200]}")
                 fetch_ok = False
@@ -319,8 +380,18 @@ with tab_top:
             markets_f = m2.multiselect("Show markets", sorted(scored["market"].unique()) if len(scored) else [],
                                        default=sorted(scored["market"].unique()) if len(scored) else [])
             pool = scored[scored["market"].isin(markets_f)] if len(scored) else scored
-            top = S.top_plays(pool, 20, min_edge)
+            capped = R.apply_price_cap(pool, price_cap, "book")
+            top = S.top_plays(capped, 20, min_edge)
+            line_hist = st.session_state.get("snapshots")
+            if line_hist is None and SNAP_PATH.exists():
+                line_hist = st.session_state.setdefault("snapshots", pd.read_csv(SNAP_PATH))
+            jit = R.jitter(line_hist[line_hist["week"] == int(week)]) if line_hist is not None and len(line_hist) \
+                else pd.DataFrame()
+            top = with_moves(top, jit)
             st.subheader(f"Top {len(top)} — {len(scored)} lines priced")
+            n_sharp = int(scored["p_sharp"].notna().sum()) if "p_sharp" in scored else 0
+            st.caption(f"Price cap {cap_label}: {len(pool) - len(capped)} rows dropped · sharp reference at the same line "
+                       f"on {n_sharp} of {len(scored)} rows")
             if top.empty:
                 st.info("No line clears the minimum edge.")
             else:
@@ -331,17 +402,26 @@ with tab_top:
                                               zip(top["vol_model"], top["vol_recent"])],
                     "Best price": top["best_price"].map(lambda x: "" if pd.isna(x) else f"{x:+.0f}"),
                     "EV at best (per $1)": top["ev_best"].round(3), "DK max ¢": top["dk_max_c"],
-                    "P(plays)": (100 * top["p_plays"]).round(0), "Model median": top["median"].round(1)})
+                    "P(plays)": (100 * top["p_plays"]).round(0), "Model median": top["median"].round(1),
+                    "P sharp": (100 * top["p_sharp"]).round(1), "EV vs sharp (per $1)": top["ev_vs_sharp"].round(3),
+                    "Line Δ": top["line_move"], "P(over) Δ pts": (100 * top["p_move"]).round(1),
+                    "Market moved": top["mkt_move"]})
                 st.dataframe(show[["game", "player", "pos", "market", "Line", "side", "P model", "P market",
-                                   "Edge pts", "Volume model / last 4", "Best price", "best_book", "EV at best (per $1)",
-                                   "DK max ¢", "Model median", "P(plays)", "books", "books_any", "devig", "tag", "why"]],
+                                   "P sharp", "Edge pts", "Volume model / last 4", "Best price", "best_book",
+                                   "EV at best (per $1)", "EV vs sharp (per $1)", "Line Δ", "P(over) Δ pts",
+                                   "Market moved", "DK max ¢", "Model median", "P(plays)", "books", "books_any",
+                                   "devig", "tag", "why"]],
                              width="stretch")
                 st.caption("books = books with both sides at this line; books_any = books posting the player at any "
                            "line. P market = de-vigged average across books (one-sided ATD keeps its vig, so its edge is "
-                           "understated). DK max ¢ = most to pay for that side on DK Predictions after the fee and "
-                           "your margin. Wait = he may sit or the QB is unsettled: re-run after the final report.")
+                           "understated). P sharp = the sharp books' no-vig probability at the same line; EV vs sharp = "
+                           "the best soft price judged against it (the market's verdict, independent of the model). "
+                           "Line Δ / P(over) Δ = change since the first fetch of this prop; Market moved = toward or "
+                           "away from this side. DK max ¢ = most to pay for that side on DK Predictions after the fee "
+                           "and your margin. Wait = he may sit or the QB is unsettled: re-run after the final report.")
+                tags = thesis_inputs("book")
                 if st.button("Add these to the ledger"):
-                    st.session_state.setdefault("ledger", []).extend(ledger_rows_from_top(top, "book"))
+                    st.session_state.setdefault("ledger", []).extend(ledger_rows_from_top(top, "book", tags))
                     st.toast(f"Logged {len(top)} rows")
             rq = S.review_queue(scored)
             with st.expander(f"Review queue — {len(rq)} rows (edge above {review_pts} pts, or simulated "
@@ -353,11 +433,35 @@ with tab_top:
             if len(missed):
                 with st.expander(f"{len(missed)} posted lines with no modeled player (name mismatch or off the roster)"):
                     st.dataframe(missed, hide_index=True, width="stretch")
+            with st.expander(f"Lines: opening read to latest — {len(jit)} props, "
+                             f"{int(jit['n_snaps'].max()) if len(jit) else 0} fetches max"):
+                st.caption("Each fetch is stored with its time. Opening = this prop's first fetch (L-alpha), latest = "
+                           "the most recent (L-omega). A move toward your side is value only if you bet before it; "
+                           "after it, the price already knows. Fetch early and again before kickoff to see the path.")
+                if len(jit):
+                    st.dataframe(jit.assign(market=jit["market"].map(S.MARKET_LABEL),
+                                            p_open=(100 * jit["p_open"]).round(1), p_last=(100 * jit["p_last"]).round(1),
+                                            p_move=(100 * jit["p_move"]).round(1), p_range=(100 * jit["p_range"]).round(1),
+                                            p_sharp_last=(100 * jit["p_sharp_last"]).round(1))
+                                 .sort_values("p_range", ascending=False), hide_index=True, width="stretch")
+                if line_hist is not None and len(line_hist):
+                    sb = io.StringIO()
+                    line_hist.to_csv(sb, index=False)
+                    st.download_button("Download line history CSV", sb.getvalue(), "gambit_snapshots.csv", "text/csv")
+                up_s = st.file_uploader("Load line history CSV (Streamlit Cloud forgets it on restart)", type="csv",
+                                        key="snap_csv")
+                if up_s is not None and st.session_state.get("snap_file") != up_s.file_id:
+                    st.session_state["snapshots"] = pd.read_csv(up_s)
+                    st.session_state["snap_file"] = up_s.file_id
+                    st.rerun()
         else:
             rows, missed = S.score_contracts(stv, slate, st.session_state.get("contracts", pd.DataFrame()),
                                              scan_cal, use_cal, recent=get_recent_volume(SEASON, int(week)))
-            top, review = S.rank_contracts(rows, 20, min_ev_c=margin_c, review_edge=review_pts / 100)
+            capped = R.apply_price_cap(rows, price_cap, "dk")
+            top, review = S.rank_contracts(capped, 20, min_ev_c=margin_c, review_edge=review_pts / 100)
             st.subheader(f"Top {len(top)} contracts (EV ≥ {margin_c}¢ after fee)")
+            st.caption(f"Price cap {cap_label}: {len(rows) - len(capped)} contract sides dropped (price + fee above "
+                       f"{100 * R.cap_prob(price_cap):.1f}¢)" if price_cap else "Price cap off")
             if top.empty:
                 st.info("No contract clears the fee plus your margin.")
             else:
@@ -365,8 +469,9 @@ with tab_top:
                                         p_plays=(100 * top["p_plays"]).round(0))[
                     ["game", "player", "market", "threshold", "side", "price_c", "p_model", "ev_c", "dk_max_c",
                      "p_plays", "tag", "why"]], width="stretch")
+                tags = thesis_inputs("dk")
                 if st.button("Add these to the ledger"):
-                    st.session_state.setdefault("ledger", []).extend(ledger_rows_from_top(top, "dk"))
+                    st.session_state.setdefault("ledger", []).extend(ledger_rows_from_top(top, "dk", tags))
                     st.toast(f"Logged {len(top)} rows")
             if len(review):
                 with st.expander(f"Review queue — {len(review)} contracts (edge above {review_pts} pts or role mismatch)"):
@@ -583,12 +688,13 @@ with tab_price:
                 st.bar_chart(pd.Series(cnt / cnt.sum(), index=np.round((edges[:-1] + edges[1:]) / 2).astype(int),
                                        name="share of sims"))
 
+            tags = thesis_inputs("price")
             if st.button("Log decision"):
                 st.session_state.setdefault("ledger", []).append(dict(
                     logged_at=dt.datetime.now().isoformat(timespec="seconds"), game=st.session_state.get("sim_label"),
                     player=stv.players.loc[pick[1], "name"], market=market, threshold=thr,
                     p_model=round(p, 4), p_plays=round(p_play, 3), yes_price=yes_px, no_price=no_px, ev_yes_c=round(ev_yes * 100, 2),
-                    ev_no_c=round(ev_no * 100, 2), side="", entry_price="", closing_price="", result=""))
+                    ev_no_c=round(ev_no * 100, 2), side="", entry_price="", closing_price="", result="") | tags)
                 st.toast("Logged")
 
 # ---------------------------------------------------------------------------
@@ -596,9 +702,15 @@ with tab_price:
 # ---------------------------------------------------------------------------
 
 with tab_ledger:
-    st.write("Fill in **side**, **entry_price** and **closing_price** (¢, the last YES/NO price before kickoff) "
-             "and **result** (1/0). Closing-line value = closing − entry for the side you bought: it is the "
-             "fastest honest signal of edge, far quicker than win rate.")
+    st.write("Every bet tests a hypothesis. Fill in **side**, **entry_price** and **closing_price** (¢ for DK "
+             "contracts, or American odds like -150 for a sportsbook: both are read as implied cents), **result** "
+             "(1/0), and keep **hypothesis**, **thesis** and **trust** as written before the bet. Closing-line value "
+             "= closing − entry for the side you bought: the fastest honest signal of edge, far quicker than win rate.")
+    with st.expander("Hypothesis registry (gambit/hypotheses.json)"):
+        st.dataframe(pd.DataFrame([dict(id=k, **v) for k, v in HYPS.items()]), hide_index=True, width="stretch")
+        st.caption(f"Each hypothesis is judged on its own tagged bets: mean CLV > 0 and hit rate above the price paid, "
+                   f"over {R.MIN_N}+ bets. Below that, results are shown but not judged. One night is one data point, "
+                   "and same-game bets on the same mechanism are correlated: they are not independent tests.")
     st.caption("Streamlit Cloud storage resets on restart — download the CSV after each session and re-upload it next time.")
     up = st.file_uploader("Load ledger CSV", type="csv")
     if up is not None and not st.session_state.get("ledger_loaded"):
@@ -608,10 +720,16 @@ with tab_ledger:
     if led.empty:
         st.info("No entries yet.")
     else:
-        led = st.data_editor(led, num_rows="dynamic", width="stretch")
+        led = st.data_editor(R.ensure_ledger_columns(led), num_rows="dynamic", width="stretch")
         st.session_state["ledger"] = led.to_dict("records")
-        e = pd.to_numeric(led.get("entry_price"), errors="coerce")
-        c = pd.to_numeric(led.get("closing_price"), errors="coerce")
+        st.markdown("**By hypothesis** — the test")
+        st.dataframe(R.rollup(led, "hypothesis"), hide_index=True, width="stretch")
+        st.markdown("**By trust (1-5)** — does your gut predict CLV?")
+        st.dataframe(R.rollup(led, "trust"), hide_index=True, width="stretch")
+        st.caption("mean_clv_c: closing − entry, implied cents (+ = beat the close). excess = hit rate − average "
+                   "implied price paid (+ = winning more often than the price assumed).")
+        e = led["entry_price"].map(R.to_implied_cents) if "entry_price" in led else pd.Series(dtype=float)
+        c = led["closing_price"].map(R.to_implied_cents) if "closing_price" in led else pd.Series(dtype=float)
         clv = (c - e).dropna()
         if len(clv):
             st.metric("Mean CLV (¢ per contract)", f"{clv.mean():+.2f}", help=f"n = {len(clv)}; s.e. ≈ {clv.std(ddof=1) / np.sqrt(len(clv)):.2f}¢" if len(clv) > 1 else "n = 1")
