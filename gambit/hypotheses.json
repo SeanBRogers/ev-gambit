@@ -1,0 +1,32 @@
+{
+  "H1": {
+    "name": "Opportunity shift",
+    "claim": "When a starter is out or limited, the player who inherits his volume (carries, targets) is underpriced when lines open.",
+    "mechanism": "Books set the opener from season roles; the redistribution after an injury report is priced late and incompletely.",
+    "test": "Mean CLV > 0 and hit rate > implied price over 30-50+ tagged bets."
+  },
+  "H2": {
+    "name": "Environment",
+    "claim": "High wind (15+ mph) shifts volume to the run game: lead-back carries rise and passing props fall by more than the market adjusts.",
+    "mechanism": "Books cut the total for wind but leave individual volume props closer to season form.",
+    "test": "Mean CLV > 0 and hit rate > implied price over 30-50+ tagged bets; grade carries vs line separately from yards."
+  },
+  "H3": {
+    "name": "Makes are noisy",
+    "claim": "Overs on props that depend on conversion (anytime TD, long yardage) are overpriced after hot streaks; volume props are not.",
+    "mechanism": "Recent results feed public demand; conversion regresses harder than opportunity.",
+    "test": "Fading tagged streak overs: mean CLV > 0 and realized rate below the implied price over 30-50+ bets."
+  },
+  "H4": {
+    "name": "Hit-rate bias",
+    "claim": "Props shown with a perfect recent hit rate (LineMate cheatsheets) are priced at or above fair.",
+    "mechanism": "Selection on past outcomes: the screen surfaces luck, and the market already prices the streak.",
+    "test": "Logged without betting (or tiny): realized rate does not exceed the implied price."
+  },
+  "H5": {
+    "name": "Market lag",
+    "claim": "DraftKings Predictions and exchange prices lag the no-vig sharp line after news.",
+    "mechanism": "Thin order books and casual counterparties update more slowly than market-making books.",
+    "test": "Bets placed when DK/exchange price is below the sharp no-vig probability: mean CLV > 0."
+  }
+}

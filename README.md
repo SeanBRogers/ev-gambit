@@ -224,6 +224,39 @@ default inputs, prices each posted line, and ranks the gap between the model and
   The list is untested against closing lines; log it to the ledger and grade CLV before
   trusting it.
 
+## v3.4 (Dec 22, 2026) — every bet is a test
+
+The model makes a price; the program around it decides what a bet is for. A bet is the test of
+a standing hypothesis, written down before the result, and graded with the others that test
+the same hypothesis, not by the night (`gambit/research.py`).
+
+- **Hypothesis registry** (`gambit/hypotheses.json`): H1 opportunity shift, H2 environment
+  (wind), H3 makes are noisy, H4 hit-rate bias, H5 market lag. Each states a claim, a mechanism
+  and its test. Edit the file to change the registry; a new hypothesis needs a mechanism, not a
+  result.
+- **Ledger tags**: every logged row carries `hypothesis`, `thesis` (one line, why it should be
+  mispriced) and `trust` (1-5, the gut call before the bet). The Ledger tab rolls up by
+  hypothesis and by trust: bets, mean CLV and its s.e., hit rate vs the average implied price
+  paid (`excess`). Below 30 bets a row is shown but marked "too few to judge". Prices may be typed
+  as DK cents or American odds; both are read as implied cents.
+- **Price cap** (sidebar, default −200): rows priced worse are dropped from the Top 20. For DK
+  contracts the test is price + fee against the cap's implied probability (−200 → 66.7¢).
+- **Sharp reference**: sharp books and exchanges (default `pinnacle,novig`) are fetched with the
+  soft books but kept out of the consensus. `P sharp` is their no-vig probability at the same line;
+  `EV vs sharp` judges the best soft price against it, independently of the model. A sharp book
+  posting a different line is a different bet and gets no probability.
+- **Line history**: every fetch is stored with its time in `gambit_snapshots.csv` (git-ignored;
+  download/upload it on Streamlit Cloud). The first read of a prop is its opener (L-alpha), the
+  latest its current read (L-omega). The Top 20 shows `Line Δ`, `P(over) Δ` and whether the market
+  moved toward or away from each side; the Lines expander lists every prop's open, latest, range and
+  number of moves. A move toward you is value only if you bet before it.
+
+Honest limits: whether Pinnacle and the exchanges post NFL player props through The Odds API is
+not verified here (rows without them show `P sharp` blank, and the caption counts coverage). Line
+history is only as fine as your fetches, and each fetch costs credits. Batch tags apply to every
+row logged together: edit them per row in the Ledger. Same-game bets on one mechanism are
+correlated and are not independent tests.
+
 ## Run it
 
 ```bash
